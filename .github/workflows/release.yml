@@ -53,6 +53,15 @@ jobs:
       - name: Build deterministic runtime.zip
         run: node scripts/build-runtime-zip.mjs
 
+      - name: Stamp release version and SHA-256 into CloudFormation templates
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          SHA="$(awk '{print $1}' dist/runtime.zip.sha256)"
+          for tpl in cloudformation/alb.yaml cloudformation/cloudfront.yaml; do
+            sed -i -E "s|releases/download/v[^/]+/runtime\\.zip|releases/download/${TAG}/runtime.zip|g" "$tpl"
+            sed -i -E "/RuntimeZipSha256:/,/Description:/ s|(Default: )[0-9a-f]{64}|\1${SHA}|" "$tpl"
+          done
+
       - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

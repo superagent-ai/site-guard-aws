@@ -72,7 +72,7 @@ Parameters:
     Description: Release URL for the pinned zero-dependency Node.js 22 Site Guard runtime zip.
   RuntimeZipSha256:
     Type: String
-    Default: ea6b2766f4da294cd775a35b374493f937254cd3389382f042bf3a433c132897
+    Default: a3cd6ce80055888949a52f0851bcb06820a2445195100df849eec7c7a74f489b
     Description: Expected SHA-256 hex digest of RuntimeZipUrl (verified before updating Lambda code).
 
 Conditions:
