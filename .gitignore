@@ -1,0 +1,8 @@
+dist/
+.build/
+**/.build/
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+.DS_Store

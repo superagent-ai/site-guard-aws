@@ -1,0 +1,686 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Superagent Site Guard for AWS (Amazon CloudFront + AWS WAFv2). Deploy in
+  us-east-1. Zero-credential WAF-First Hybrid stack with CLOUDFRONT-scoped
+  WAFv2 Rule Group, Sync/Decoy Lambdas, and viewer-request/viewer-response
+  CloudFront Functions.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Superagent Configuration
+        Parameters:
+          - SiteKeySsmParameter
+          - OriginUrl
+          - SuperagentUrl
+      - Label:
+          default: CloudFront Options
+        Parameters:
+          - CreateCloudFrontFunctions
+          - UseApiGatewayOrigin
+          - ScopeToHostname
+          - BotControlEnabled
+      - Label:
+          default: Advanced Options
+        Parameters:
+          - NamePrefix
+          - RuntimeZipUrl
+          - RuntimeZipSha256
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: superagent-site-guard-cf
+    AllowedPattern: "^[a-zA-Z0-9-]+$"
+    MaxLength: 26
+    Description: Prefix for all created AWS resources (must deploy in us-east-1).
+  SiteKeySsmParameter:
+    Type: String
+    Default: /superagent/site-guard/site-key
+    Description: SSM Parameter Store SecureString name in us-east-1 holding SUPERAGENT_SITE_KEY.
+  OriginUrl:
+    Type: String
+    Description: Base URL of your origin (e.g. https://app.example.com) used to merge /robots.txt and /llms.txt.
+  SuperagentUrl:
+    Type: String
+    Default: https://www.superagent.sh
+    Description: Superagent API base URL.
+  CreateCloudFrontFunctions:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Set false if your CloudFront behavior already has viewer-request/viewer-response functions.
+  UseApiGatewayOrigin:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Set true to front the Decoy Lambda with an API Gateway HTTP API instead of a public Lambda Function URL.
+  ScopeToHostname:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Set true if your Web ACL protects multiple hostnames and Site Guard should match only this site's Host header.
+  BotControlEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Set true if AWS Managed Rules Bot Control runs before Site Guard in your Web ACL.
+  RuntimeZipUrl:
+    Type: String
+    Default: https://github.com/superagent-ai/site-guard-aws/releases/download/v0.1.0/runtime.zip
+    Description: Release URL for the pinned zero-dependency Node.js 22 Site Guard runtime zip.
+  RuntimeZipSha256:
+    Type: String
+    Default: ea6b2766f4da294cd775a35b374493f937254cd3389382f042bf3a433c132897
+    Description: Expected SHA-256 hex digest of RuntimeZipUrl (verified before updating Lambda code).
+
+Conditions:
+  ShouldCreateCfFunctions: !Equals [!Ref CreateCloudFrontFunctions, "true"]
+  UseApiGateway: !Equals [!Ref UseApiGatewayOrigin, "true"]
+  UseLambdaUrl: !Equals [!Ref UseApiGatewayOrigin, "false"]
+
+Resources:
+  AllowlistV4:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-allowlist-v4"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: []
+
+  AllowlistV6:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-allowlist-v6"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV6
+      Addresses: []
+
+  UnblockedV4:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-unblocked-v4"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: []
+
+  UnblockedV6:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-unblocked-v6"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV6
+      Addresses: []
+
+  BlockedV4:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-blocked-v4"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: []
+
+  BlockedV6:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-blocked-v6"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV6
+      Addresses: []
+
+  EscalatedV4:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-escalated-v4"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: []
+
+  EscalatedV6:
+    Type: AWS::WAFv2::IPSet
+    Properties:
+      Name: !Sub "${NamePrefix}-escalated-v6"
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV6
+      Addresses: []
+
+  DecoyRegexSet:
+    Type: AWS::WAFv2::RegexPatternSet
+    Properties:
+      Name: !Sub "${NamePrefix}-decoys"
+      Scope: CLOUDFRONT
+      Description: Superagent Site Guard active decoy path patterns (managed by Sync Lambda)
+      RegularExpressionList: []
+
+  SiteGuardRuleGroup:
+    Type: AWS::WAFv2::RuleGroup
+    Properties:
+      Name: !Sub "${NamePrefix}-rules"
+      Scope: CLOUDFRONT
+      Capacity: 250
+      Description: Superagent Site Guard WAF rules (managed by Sync Lambda)
+      Rules: []
+      VisibilityConfig:
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "${NamePrefix}-RuleGroup"
+        SampledRequestsEnabled: true
+
+  FastSyncQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-fast-sync"
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 300
+
+  SecretsGeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SiteGuardSecretsSsm
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                Resource:
+                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${NamePrefix}/marker-secret"
+                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${NamePrefix}/passthrough-secret"
+
+  SecretsGeneratorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-secrets-init"
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt SecretsGeneratorRole.Arn
+      Code:
+        ZipFile: |
+          import crypto from "node:crypto";
+          import { SSMClient, GetParameterCommand, PutParameterCommand, DeleteParameterCommand } from "@aws-sdk/client-ssm";
+          const ssm = new SSMClient({});
+          async function send(e, status, data, reason) {
+            await fetch(e.ResponseURL, {
+              method: "PUT",
+              headers: { "content-type": "" },
+              body: JSON.stringify({
+                Status: status,
+                Reason: reason || "OK",
+                PhysicalResourceId: e.PhysicalResourceId || `${e.ResourceProperties.Prefix}-secrets`,
+                StackId: e.StackId,
+                RequestId: e.RequestId,
+                LogicalResourceId: e.LogicalResourceId,
+                NoEcho: true,
+                Data: data || {},
+              }),
+            });
+          }
+          async function ensure(name) {
+            try {
+              const r = await ssm.send(new GetParameterCommand({ Name: name, WithDecryption: true }));
+              if (r.Parameter?.Value) return r.Parameter.Value;
+            } catch {}
+            const val = crypto.randomBytes(16).toString("hex");
+            await ssm.send(new PutParameterCommand({ Name: name, Value: val, Type: "SecureString", Overwrite: true }));
+            return val;
+          }
+          export async function handler(event) {
+            const p = event.ResourceProperties.Prefix;
+            const m = `/${p}/marker-secret`;
+            const t = `/${p}/passthrough-secret`;
+            try {
+              if (event.RequestType === "Delete") {
+                for (const name of [m, t]) {
+                  try { await ssm.send(new DeleteParameterCommand({ Name: name })); } catch {}
+                }
+                return await send(event, "SUCCESS", {});
+              }
+              const MarkerSecret = await ensure(m);
+              const PassthroughSecret = await ensure(t);
+              await send(event, "SUCCESS", { MarkerSecret, PassthroughSecret });
+            } catch (err) {
+              await send(event, "FAILED", {}, err?.message || String(err));
+            }
+          }
+
+  InternalSecrets:
+    Type: Custom::SiteGuardSecrets
+    Properties:
+      ServiceToken: !GetAtt SecretsGeneratorFunction.Arn
+      Prefix: !Ref NamePrefix
+
+  SyncRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${NamePrefix}-sync-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SiteGuardSyncPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - wafv2:GetIPSet
+                  - wafv2:UpdateIPSet
+                  - wafv2:GetRegexPatternSet
+                  - wafv2:UpdateRegexPatternSet
+                  - wafv2:GetRuleGroup
+                  - wafv2:UpdateRuleGroup
+                Resource:
+                  - !GetAtt SiteGuardRuleGroup.Arn
+                  - !GetAtt DecoyRegexSet.Arn
+                  - !GetAtt AllowlistV4.Arn
+                  - !GetAtt AllowlistV6.Arn
+                  - !GetAtt UnblockedV4.Arn
+                  - !GetAtt UnblockedV6.Arn
+                  - !GetAtt BlockedV4.Arn
+                  - !GetAtt BlockedV6.Arn
+                  - !GetAtt EscalatedV4.Arn
+                  - !GetAtt EscalatedV6.Arn
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/*"
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${NamePrefix}/billing-state"
+              - Effect: Allow
+                Action: cloudwatch:GetMetricStatistics
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt FastSyncQueue.Arn
+
+  DecoyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${NamePrefix}-decoy-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SiteGuardDecoyPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/*"
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt FastSyncQueue.Arn
+
+  DecoyFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-decoy"
+      Role: !GetAtt DecoyRole.Arn
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: decoy-lambda.handler
+      Timeout: 10
+      MemorySize: 256
+      Code:
+        ZipFile: "export async function handler(){ return { statusCode: 404, body: '' }; }"
+      Environment:
+        Variables:
+          SUPERAGENT_URL: !Ref SuperagentUrl
+          SITE_KEY_SSM_PARAMETER: !Ref SiteKeySsmParameter
+          ORIGIN_URL: !Ref OriginUrl
+          DECOY_MARKER_SECRET: !GetAtt InternalSecrets.MarkerSecret
+          PASSTHROUGH_SECRET: !GetAtt InternalSecrets.PassthroughSecret
+          FAST_SYNC_SQS_URL: !Ref FastSyncQueue
+          CLOUDFRONT_COOKIE_HEADER: "true"
+
+  DecoyFunctionUrl:
+    Type: AWS::Lambda::Url
+    Condition: UseLambdaUrl
+    Properties:
+      TargetFunctionArn: !GetAtt DecoyFunction.Arn
+      AuthType: NONE
+
+  DecoyFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseLambdaUrl
+    Properties:
+      FunctionName: !Ref DecoyFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  DecoyFunctionUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseLambdaUrl
+    Properties:
+      FunctionName: !Ref DecoyFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  DecoyHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Condition: UseApiGateway
+    Properties:
+      Name: !Sub "${NamePrefix}-decoy-api"
+      ProtocolType: HTTP
+
+  DecoyHttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Condition: UseApiGateway
+    Properties:
+      ApiId: !Ref DecoyHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DecoyFunction.Arn}/invocations"
+      PayloadFormatVersion: "2.0"
+
+  DecoyHttpApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: UseApiGateway
+    Properties:
+      ApiId: !Ref DecoyHttpApi
+      RouteKey: "$default"
+      Target: !Sub "integrations/${DecoyHttpApiIntegration}"
+
+  DecoyHttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Condition: UseApiGateway
+    Properties:
+      ApiId: !Ref DecoyHttpApi
+      StageName: "$default"
+      AutoDeploy: true
+
+  DecoyHttpApiPermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseApiGateway
+    Properties:
+      FunctionName: !Ref DecoyFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DecoyHttpApi}/*/*"
+
+  DecoyRouterCloudFrontFunction:
+    Type: AWS::CloudFront::Function
+    Condition: ShouldCreateCfFunctions
+    Properties:
+      Name: !Sub "${NamePrefix}-decoy-router"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Routes AWS WAF-tagged Site Guard decoy requests via cf.updateRequestOrigin()
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub
+        - |
+          import cf from 'cloudfront';
+          var MARKER = '${Marker}';
+          var DECOY_ORIGIN = '${DecoyHost}';
+          function handler(event) {
+            var req = event.request;
+            var tag = req.headers['x-amzn-waf-sa-decoy'];
+            if (!tag || tag.value !== MARKER) return req;
+            var origUri = req.uri || '/';
+            req.uri = '/__sa_decoy/' + event.context.requestId + origUri;
+            var customHeaders = {
+              'x-sa-orig-uri': origUri,
+              'x-sa-client-ip': event.viewer && event.viewer.ip ? event.viewer.ip : '',
+              'x-sa-marker': MARKER
+            };
+            if (req.headers.host && req.headers.host.value) customHeaders['x-sa-orig-host'] = req.headers.host.value;
+            if (req.headers['user-agent'] && req.headers['user-agent'].value) customHeaders['x-sa-user-agent'] = req.headers['user-agent'].value;
+            if (req.headers.authorization && req.headers.authorization.value) customHeaders['x-sa-auth'] = req.headers.authorization.value;
+            if (req.headers['x-superagent-scanner'] && req.headers['x-superagent-scanner'].value) customHeaders['x-sa-scanner'] = req.headers['x-superagent-scanner'].value;
+            if (req.cookies && req.cookies.sa_trip && req.cookies.sa_trip.value) customHeaders['x-sa-trip'] = req.cookies.sa_trip.value;
+            cf.updateRequestOrigin({
+              domainName: DECOY_ORIGIN,
+              customHeaders: customHeaders,
+              customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] }
+            });
+            return req;
+          }
+        - Marker: !GetAtt InternalSecrets.MarkerSecret
+          DecoyHost: !Select
+            - 2
+            - !Split
+              - "/"
+              - !If [UseApiGateway, !GetAtt DecoyHttpApi.ApiEndpoint, !GetAtt DecoyFunctionUrl.FunctionUrl]
+
+  DecoyResponseCloudFrontFunction:
+    Type: AWS::CloudFront::Function
+    Condition: ShouldCreateCfFunctions
+    Properties:
+      Name: !Sub "${NamePrefix}-decoy-response"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Preserves Site Guard Set-Cookie sa_trip on decoy responses regardless of Cache Policy
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var res = event.response;
+          var sc = res.headers['x-sa-set-cookie'];
+          if (!sc || !sc.value) return res;
+          var raw = sc.value;
+          delete res.headers['x-sa-set-cookie'];
+          var semi = raw.indexOf(';');
+          var pair = semi === -1 ? raw : raw.slice(0, semi);
+          var eq = pair.indexOf('=');
+          if (eq > 0) {
+            var name = pair.slice(0, eq).trim();
+            var value = pair.slice(eq + 1).trim();
+            var attributes = semi === -1 ? '' : raw.slice(semi + 1).trim();
+            if (!res.cookies) res.cookies = {};
+            res.cookies[name] = attributes ? { value: value, attributes: attributes } : { value: value };
+          }
+          return res;
+        }
+
+  SyncFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-sync"
+      Role: !GetAtt SyncRole.Arn
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: sync-lambda.handler
+      Timeout: 45
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      Code:
+        ZipFile: "export async function handler(){ return { status: 'bootstrapping' }; }"
+      Environment:
+        Variables:
+          SUPERAGENT_URL: !Ref SuperagentUrl
+          SITE_KEY_SSM_PARAMETER: !Ref SiteKeySsmParameter
+          BILLING_STATE_SSM_PARAMETER: !Sub "/${NamePrefix}/billing-state"
+          WAF_SCOPE: CLOUDFRONT
+          WAF_RULE_GROUP_ID: !GetAtt SiteGuardRuleGroup.Id
+          WAF_RULE_GROUP_NAME: !Sub "${NamePrefix}-rules"
+          WAF_DECOY_REGEX_SET_ID: !GetAtt DecoyRegexSet.Id
+          WAF_DECOY_REGEX_SET_NAME: !Sub "${NamePrefix}-decoys"
+          WAF_DECOY_REGEX_SET_ARN: !GetAtt DecoyRegexSet.Arn
+          WAF_METRIC_PREFIX: !Sub "${NamePrefix}"
+          DECOY_MARKER_SECRET: !GetAtt InternalSecrets.MarkerSecret
+          PASSTHROUGH_SECRET: !GetAtt InternalSecrets.PassthroughSecret
+          SCOPE_TO_HOSTNAME: !Ref ScopeToHostname
+          BOT_CONTROL_ENABLED: !Ref BotControlEnabled
+          WAF_IP_SETS_JSON: !Sub >-
+            {"allowlistV4":{"id":"${AllowlistV4.Id}","name":"${NamePrefix}-allowlist-v4","arn":"${AllowlistV4.Arn}"},"allowlistV6":{"id":"${AllowlistV6.Id}","name":"${NamePrefix}-allowlist-v6","arn":"${AllowlistV6.Arn}"},"unblockedV4":{"id":"${UnblockedV4.Id}","name":"${NamePrefix}-unblocked-v4","arn":"${UnblockedV4.Arn}"},"unblockedV6":{"id":"${UnblockedV6.Id}","name":"${NamePrefix}-unblocked-v6","arn":"${UnblockedV6.Arn}"},"blockedV4":{"id":"${BlockedV4.Id}","name":"${NamePrefix}-blocked-v4","arn":"${BlockedV4.Arn}"},"blockedV6":{"id":"${BlockedV6.Id}","name":"${NamePrefix}-blocked-v6","arn":"${BlockedV6.Arn}"},"escalatedV4":{"id":"${EscalatedV4.Id}","name":"${NamePrefix}-escalated-v4","arn":"${EscalatedV4.Arn}"},"escalatedV6":{"id":"${EscalatedV6.Id}","name":"${NamePrefix}-escalated-v6","arn":"${EscalatedV6.Arn}"}}
+
+  RuntimeBootstrapRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SiteGuardRuntimeBootstrap
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:UpdateFunctionCode
+                  - lambda:GetFunctionConfiguration
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt SyncFunction.Arn
+                  - !GetAtt DecoyFunction.Arn
+
+  RuntimeBootstrapFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-runtime-bootstrap"
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt RuntimeBootstrapRole.Arn
+      Code:
+        ZipFile: |
+          import crypto from "node:crypto";
+          import { LambdaClient, UpdateFunctionCodeCommand, GetFunctionConfigurationCommand, InvokeCommand } from "@aws-sdk/client-lambda";
+          const lambda = new LambdaClient({});
+          async function send(e, status, reason) {
+            await fetch(e.ResponseURL, {
+              method: "PUT",
+              headers: { "content-type": "" },
+              body: JSON.stringify({
+                Status: status,
+                Reason: reason || "OK",
+                PhysicalResourceId: e.PhysicalResourceId || `${e.ResourceProperties.SyncFn}-bootstrap`,
+                StackId: e.StackId,
+                RequestId: e.RequestId,
+                LogicalResourceId: e.LogicalResourceId,
+                Data: {},
+              }),
+            });
+          }
+          async function waitUpdated(fn) {
+            for (let i = 0; i < 20; i++) {
+              const cfg = await lambda.send(new GetFunctionConfigurationCommand({ FunctionName: fn }));
+              if (cfg.LastUpdateStatus !== "InProgress") return;
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+          }
+          export async function handler(event) {
+            try {
+              if (event.RequestType === "Delete") return await send(event, "SUCCESS");
+              const { ZipUrl, ZipSha256, SyncFn, DecoyFn } = event.ResourceProperties;
+              const res = await fetch(ZipUrl, { signal: AbortSignal.timeout(20_000) });
+              if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+              const bytes = new Uint8Array(await res.arrayBuffer());
+              if (ZipSha256) {
+                const actual = crypto.createHash("sha256").update(bytes).digest("hex");
+                if (actual !== ZipSha256.trim().toLowerCase()) {
+                  throw new Error(`SHA-256 mismatch: expected ${ZipSha256}, got ${actual}`);
+                }
+              }
+              for (const fn of [DecoyFn, SyncFn]) {
+                await lambda.send(new UpdateFunctionCodeCommand({ FunctionName: fn, ZipFile: bytes }));
+                await waitUpdated(fn);
+              }
+              await lambda.send(new InvokeCommand({ FunctionName: SyncFn, InvocationType: "Event", Payload: "{}" }));
+              await send(event, "SUCCESS");
+            } catch (err) {
+              await send(event, "FAILED", err?.message || String(err));
+            }
+          }
+
+  RuntimeBootstrap:
+    Type: Custom::SiteGuardRuntime
+    Properties:
+      ServiceToken: !GetAtt RuntimeBootstrapFunction.Arn
+      ZipUrl: !Ref RuntimeZipUrl
+      ZipSha256: !Ref RuntimeZipSha256
+      SyncFn: !Ref SyncFunction
+      DecoyFn: !Ref DecoyFunction
+
+  SyncScheduleRule:
+    Type: AWS::Events::Rule
+    DependsOn: RuntimeBootstrap
+    Properties:
+      Name: !Sub "${NamePrefix}-sync-1m"
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Id: SiteGuardSyncTarget
+          Arn: !GetAtt SyncFunction.Arn
+
+  EventBridgeSyncPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SyncFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SyncScheduleRule.Arn
+
+  FastSyncEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    DependsOn: RuntimeBootstrap
+    Properties:
+      EventSourceArn: !GetAtt FastSyncQueue.Arn
+      FunctionName: !Ref SyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 3
+
+Outputs:
+  WafRuleGroupArn:
+    Description: Reference this ARN at priority 0 of your CLOUDFRONT AWS WAFv2 Web ACL.
+    Value: !GetAtt SiteGuardRuleGroup.Arn
+  CloudFrontFunctionArn:
+    Condition: ShouldCreateCfFunctions
+    Description: Attach as viewer-request function association on your CloudFront cache behavior.
+    Value: !GetAtt DecoyRouterCloudFrontFunction.FunctionARN
+  CloudFrontResponseFunctionArn:
+    Condition: ShouldCreateCfFunctions
+    Description: Attach as viewer-response function association on your CloudFront cache behavior.
+    Value: !GetAtt DecoyResponseCloudFrontFunction.FunctionARN
+  DecoyOriginUrl:
+    Description: HTTPS endpoint (Lambda Function URL or API Gateway HTTP API) used as the dynamic decoy origin.
+    Value: !If [UseApiGateway, !GetAtt DecoyHttpApi.ApiEndpoint, !GetAtt DecoyFunctionUrl.FunctionUrl]
+  DecoyOriginHost:
+    Description: Bare hostname of the dynamic decoy origin (for custom CloudFront Function composition).
+    Value: !Select
+      - 2
+      - !Split
+        - "/"
+        - !If [UseApiGateway, !GetAtt DecoyHttpApi.ApiEndpoint, !GetAtt DecoyFunctionUrl.FunctionUrl]
+  SyncLambdaArn:
+    Description: ARN of the 1-minute Site Guard WAF sync Lambda.
+    Value: !GetAtt SyncFunction.Arn

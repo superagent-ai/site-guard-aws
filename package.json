@@ -1,0 +1,14 @@
+{
+  "name": "@superagent-labs/site-guard-aws",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Superagent Site Guard runtime, Terraform modules, and CloudFormation templates for AWS WAF (ALB and CloudFront).",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build:zip": "node scripts/build-runtime-zip.mjs"
+  }
+}
