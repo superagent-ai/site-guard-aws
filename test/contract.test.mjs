@@ -5,6 +5,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import {
+  buildAlbPathRuleBatches,
   buildDecoyRegexPatterns,
   compileWafPlan,
   splitIpSets,
@@ -25,6 +26,9 @@ const SAMPLE_DECOYS = [
   { id: "internal_admin", path: "/internal/admin", match: "prefix", group: "lure", severity: "challenge", response: "admin_login" },
   { id: "internal_api", path: "/internal/api/v2/", match: "prefix", group: "scanner", severity: "challenge", response: "internal_api", tokenOnly: true },
   { id: "ai_models", path: "/v1/models", match: "exact", group: "scanner", severity: "challenge", response: "ai_api" },
+  { id: "mcp_root", path: "/mcp", match: "exact", group: "scanner", severity: "challenge", response: "mcp" },
+  { id: "graphql", path: "/graphql", match: "exact", group: "scanner", severity: "challenge", response: "graphql" },
+  { id: "debug_json", path: "/api/debug/config", match: "exact", group: "scanner", severity: "challenge", response: "debug_json" },
 ];
 
 test("compileWafPlan builds spoof-proof, drift-safe AWS WAFv2 rules within quota limits", () => {
@@ -174,6 +178,24 @@ test("decoy-lambda handles ALB and CloudFront Function URL events end-to-end aga
         headers: { "content-type": "text/plain; charset=utf-8" },
       });
     }
+    if (u.pathname === "/graphql" && headers["x-sa-passthrough"] === "pass-secret") {
+      if (headers["x-real-graphql"] === "1" || String(init.body || "").includes("realOrigin")) {
+        return new Response(JSON.stringify({ errors: [{ message: "Not found" }] }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    if (u.pathname === "/mcp" && headers["x-sa-passthrough"] === "pass-secret") {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "content-type": "text/html" },
+      });
+    }
     return new Response("Not Found", { status: 404 });
   };
 
@@ -264,6 +286,132 @@ test("decoy-lambda handles ALB and CloudFront Function URL events end-to-end aga
     });
     assert.equal(llmsRes.statusCode, 200);
     assert.ok(llmsRes.body.includes("# Internal Services"));
+
+    // 6. Interactive POST /mcp forwards bounded JSON-RPC body (including base64 ALB bodies) and CSRF headers
+    const mcpRpc = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const mcpRes = await decoyHandler({
+      httpMethod: "POST",
+      path: "/mcp",
+      headers: {
+        host: "aws-test.example.com",
+        "x-forwarded-proto": "https",
+        "x-forwarded-for": "203.0.113.42",
+        "x-amzn-waf-sa-decoy": "marker-secret",
+        "content-type": "application/json; charset=utf-8",
+        origin: "https://aws-test.example.com",
+        "sec-fetch-site": "same-origin",
+      },
+      body: Buffer.from(mcpRpc, "utf8").toString("base64"),
+      isBase64Encoded: true,
+      requestContext: { elb: { targetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/1" } },
+    });
+    assert.equal(mcpRes.statusCode, 200);
+    const mcpHit = receivedDecoys[receivedDecoys.length - 1];
+    assert.equal(mcpHit.decoy_id, "mcp_root");
+    assert.equal(mcpHit.body, mcpRpc);
+    assert.equal(mcpHit.content_type, "application/json; charset=utf-8");
+    assert.equal(mcpHit.origin, "https://aws-test.example.com");
+    assert.equal(mcpHit.sec_fetch_site, "same-origin");
+
+    // 7. Cross-site text/plain POST /mcp does NOT forward body (CSRF protection)
+    const csrfMcpRes = await decoyHandler({
+      rawPath: "/__sa_decoy/req-csrf/mcp",
+      requestContext: { http: { method: "POST", sourceIp: "10.0.0.1" } },
+      headers: {
+        "x-sa-orig-uri": "/mcp",
+        "x-sa-orig-host": "aws-test.example.com",
+        "x-sa-client-ip": "198.51.100.88",
+        "x-sa-marker": "marker-secret",
+        "x-sa-content-type": "text/plain",
+        "x-sa-origin": "https://evil.example",
+        "x-sa-sec-fetch-site": "cross-site",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "x" } }),
+    });
+    assert.equal(csrfMcpRes.statusCode, 200);
+    const csrfHit = receivedDecoys[receivedDecoys.length - 1];
+    assert.equal(csrfHit.body, null);
+    assert.equal(csrfHit.content_type, "text/plain");
+    assert.equal(csrfHit.origin, "https://evil.example");
+    assert.equal(csrfHit.sec_fetch_site, "cross-site");
+
+    // 8. Oversized POST /mcp body (>8 KiB) is dropped to null
+    await decoyHandler({
+      httpMethod: "POST",
+      path: "/mcp",
+      headers: {
+        host: "aws-test.example.com",
+        "x-forwarded-proto": "https",
+        "x-amzn-waf-sa-decoy": "marker-secret",
+        "content-type": "application/json",
+      },
+      body: "x".repeat(9000),
+      requestContext: { elb: { targetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/1" } },
+    });
+    assert.equal(receivedDecoys[receivedDecoys.length - 1].body, null);
+
+    // 9. admin_login POST never forwards request body (never log credentials)
+    await decoyHandler({
+      httpMethod: "POST",
+      path: "/internal/admin",
+      headers: {
+        host: "aws-test.example.com",
+        "x-forwarded-proto": "https",
+        "x-amzn-waf-sa-decoy": "marker-secret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ user: "admin", pass: "hunter2" }),
+      requestContext: { elb: { targetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/1" } },
+    });
+    assert.equal(receivedDecoys[receivedDecoys.length - 1].body, null);
+
+    // 10. debug_json forwards Authorization header for canary token detection
+    const canaryAuth = `Bearer int_${"a".repeat(38)}`;
+    await decoyHandler({
+      httpMethod: "GET",
+      path: "/api/debug/config",
+      headers: {
+        host: "aws-test.example.com",
+        "x-forwarded-proto": "https",
+        "x-amzn-waf-sa-decoy": "marker-secret",
+        authorization: canaryAuth,
+      },
+      requestContext: { elb: { targetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/1" } },
+    });
+    assert.equal(receivedDecoys[receivedDecoys.length - 1].authorization, canaryAuth);
+
+    // 11. POST /graphql treats origin JSON 404 as real API and 405 as decoy with body forwarding
+    const realGqlRes = await decoyHandler({
+      httpMethod: "POST",
+      path: "/graphql",
+      headers: {
+        host: "aws-test.example.com",
+        "x-forwarded-proto": "https",
+        "x-amzn-waf-sa-decoy": "marker-secret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ query: "{ realOrigin }" }),
+      requestContext: { elb: { targetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/1" } },
+    });
+    assert.equal(realGqlRes.statusCode, 404);
+    assert.ok(realGqlRes.body.includes("Not found"));
+
+    const decoyGqlBody = JSON.stringify({ query: "{ __schema { types { name } } }" });
+    const decoyGqlRes = await decoyHandler({
+      httpMethod: "POST",
+      path: "/graphql",
+      headers: {
+        host: "aws-test.example.com",
+        "x-forwarded-proto": "https",
+        "x-amzn-waf-sa-decoy": "marker-secret",
+        "content-type": "application/json",
+      },
+      body: decoyGqlBody,
+      requestContext: { elb: { targetGroupArn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/1" } },
+    });
+    assert.equal(decoyGqlRes.statusCode, 200);
+    assert.equal(receivedDecoys[receivedDecoys.length - 1].decoy_id, "graphql");
+    assert.equal(receivedDecoys[receivedDecoys.length - 1].body, decoyGqlBody);
   } finally {
     globalThis.fetch = origFetch;
     process.env = prevEnv;
@@ -316,6 +464,33 @@ test("CloudFront viewer-request and viewer-response helpers compose cleanly with
   assert.equal(updatedOrigins[0].customOriginConfig.protocol, "https");
   assert.equal(updatedOrigins[0].customOriginConfig.port, 443);
 
+  // WAF-tagged POST decoy forwards CSRF headers while staying within CloudFront's 10 customHeaders limit
+  const postDecoyReq = reqCtx.handler({
+    context: { requestId: "req-3" },
+    viewer: { ip: "198.51.100.3" },
+    request: {
+      method: "POST",
+      uri: "/mcp",
+      headers: {
+        host: { value: "app.example.com" },
+        "x-amzn-waf-sa-decoy": { value: "marker-xyz" },
+        "content-type": { value: "application/json" },
+        origin: { value: "https://evil.example" },
+        "sec-fetch-site": { value: "cross-site" },
+        authorization: { value: "Bearer int_test" },
+        "x-superagent-scanner": { value: "scan-secret" },
+        "user-agent": { value: "curl/8.0" },
+      },
+      cookies: { sa_trip: { value: "blk" } },
+    },
+  });
+  assert.equal(postDecoyReq.uri, "/__sa_decoy/req-3/mcp");
+  const postCustomHeaders = updatedOrigins[1].customHeaders;
+  assert.ok(Object.keys(postCustomHeaders).length <= 10);
+  assert.equal(postCustomHeaders["x-sa-content-type"], "application/json");
+  assert.equal(postCustomHeaders["x-sa-origin"], "https://evil.example");
+  assert.equal(postCustomHeaders["x-sa-sec-fetch-site"], "cross-site");
+
   // 2. Test viewer-response helper prepended to a customer's existing function
   const resHelper = fs.readFileSync(
     path.join(srcDir, "cloudfront-viewer-response-helper.js"),
@@ -343,4 +518,42 @@ test("CloudFront viewer-request and viewer-response helpers compose cleanly with
     outRes.cookies.sa_trip.attributes,
     "Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax",
   );
+});
+
+test("ALB path batches and WAF regex patterns stay within limits for expanded AI/API decoy catalog", () => {
+  const expandedDecoys = [
+    ...SAMPLE_DECOYS,
+    { id: "openapi", path: "/openapi.json", match: "exact", response: "openapi_json" },
+    { id: "swagger_json", path: "/swagger.json", match: "exact", response: "openapi_json" },
+    { id: "swagger_ui", path: "/swagger-ui.html", match: "exact", response: "swagger_ui" },
+    { id: "agent_json", path: "/.well-known/agent.json", match: "exact", response: "agent_card" },
+    { id: "agent_card", path: "/.well-known/agent-card.json", match: "exact", response: "agent_card" },
+    { id: "mcp_wk", path: "/.well-known/mcp.json", match: "exact", response: "mcp_well_known" },
+    { id: "llms_full", path: "/llms-full.txt", match: "exact", response: "llms_full" },
+    { id: "actuator_env", path: "/actuator/env", match: "exact", response: "actuator_env" },
+    { id: "tfstate", path: "/terraform.tfstate", match: "exact", response: "terraform_state" },
+    { id: "docker_compose", path: "/docker-compose.yml", match: "exact", response: "docker_compose" },
+    { id: "metrics", path: "/metrics", match: "exact", response: "prometheus_metrics" },
+    { id: "sourcemap", path: "/app.js.map", match: "exact", response: "source_map" },
+  ];
+
+  const batches = buildAlbPathRuleBatches({
+    enabled: true,
+    decoys: expandedDecoys,
+    robots: "Disallow: /internal/admin\n",
+    agent_lures: { llms: "## Internal" },
+  });
+  const flat = batches.flat();
+  assert.ok(flat.includes("/.well-known/*"));
+  assert.ok(flat.includes("/swagger*"));
+  assert.ok(flat.includes("/actuator/*"));
+  assert.ok(!flat.includes("/.well-known/agent.json*"));
+  assert.ok(!flat.includes("/swagger.json*"));
+  assert.ok(batches.length <= 6);
+
+  const patterns = buildDecoyRegexPatterns(expandedDecoys);
+  assert.ok(patterns.length >= 1 && patterns.length <= 10);
+  for (const pat of patterns) {
+    assert.ok(pat.length <= 200);
+  }
 });

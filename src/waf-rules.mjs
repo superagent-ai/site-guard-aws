@@ -108,6 +108,12 @@ export function buildAlbPathRuleBatches(config) {
       patterns.add("/.env*");
     } else if (p.startsWith("/.git/")) {
       patterns.add("/.git/*");
+    } else if (p.startsWith("/.well-known/")) {
+      patterns.add("/.well-known/*");
+    } else if (p.startsWith("/swagger")) {
+      patterns.add("/swagger*");
+    } else if (p.startsWith("/actuator/")) {
+      patterns.add("/actuator/*");
     } else if (decoy.match === "prefix") {
       patterns.add(`${p}*`);
     } else {
