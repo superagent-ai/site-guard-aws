@@ -40,7 +40,7 @@ aws ssm put-parameter \
 
 ```hcl
 module "site_guard" {
-  source = "github.com/superagent-ai/site-guard-aws//terraform/modules/alb?ref=v0.1.0"
+  source = "github.com/superagent-ai/site-guard-aws//terraform/modules/alb?ref=v0.1.1"
 
   site_key_ssm_parameter  = "/superagent/site-guard/site-key"
   alb_listener_arn        = aws_lb_listener.https.arn
@@ -55,7 +55,7 @@ Then reference `module.site_guard.waf_rule_group_arn` at priority `0` of your `R
 
 ```hcl
 module "site_guard" {
-  source = "github.com/superagent-ai/site-guard-aws//terraform/modules/cloudfront?ref=v0.1.0"
+  source = "github.com/superagent-ai/site-guard-aws//terraform/modules/cloudfront?ref=v0.1.1"
 
   site_key_ssm_parameter = "/superagent/site-guard/site-key"
   origin_url             = "https://app.example.com"
@@ -68,8 +68,8 @@ Then:
 
 #### 1-Click CloudFormation (AWS Console)
 
-- **Regional ALB**: [Launch Stack in AWS Console](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https://superagent-site-guard-aws-templates.s3.us-east-1.amazonaws.com/v0.1.0/alb.yaml&stackName=superagent-site-guard) (`cloudformation/alb.yaml`)
-- **Amazon CloudFront (`us-east-1`)**: [Launch Stack in AWS Console](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://superagent-site-guard-aws-templates.s3.us-east-1.amazonaws.com/v0.1.0/cloudfront.yaml&stackName=superagent-site-guard-cf) (`cloudformation/cloudfront.yaml`)
+- **Regional ALB**: [Launch Stack in AWS Console](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https://superagent-site-guard-aws-templates.s3.us-east-1.amazonaws.com/v0.1.1/alb.yaml&stackName=superagent-site-guard) (`cloudformation/alb.yaml`)
+- **Amazon CloudFront (`us-east-1`)**: [Launch Stack in AWS Console](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://superagent-site-guard-aws-templates.s3.us-east-1.amazonaws.com/v0.1.1/cloudfront.yaml&stackName=superagent-site-guard-cf) (`cloudformation/cloudfront.yaml`)
 
 Both templates automatically verify the SHA-256 of the pinned `runtime.zip` GitHub release asset before loading it into Lambda — no S3 upload required, works in any AWS region.
 
@@ -83,7 +83,7 @@ AWS CloudFront allows one `viewer-request` and one `viewer-response` CloudFront 
 
 ```hcl
 module "site_guard" {
-  source = "github.com/superagent-ai/site-guard-aws//terraform/modules/cloudfront?ref=v0.1.0"
+  source = "github.com/superagent-ai/site-guard-aws//terraform/modules/cloudfront?ref=v0.1.1"
 
   site_key_ssm_parameter      = "/superagent/site-guard/site-key"
   origin_url                  = "https://app.example.com"
