@@ -1,12 +1,27 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
 export const TOKEN_PREFIX = "int_";
+export const MAX_FORWARDED_BODY_BYTES = 8192;
 export const ORIGIN_FIRST_RESPONSES = new Set([
   "ai_api",
   "mcp",
   "internal_api",
   "ollama_api",
+  "graphql",
 ]);
+export const JSON_404_REAL_RESPONSES = new Set([
+  "ai_api",
+  "mcp",
+  "ollama_api",
+  "graphql",
+]);
+export const TOKEN_RESPONSES = new Set([
+  "internal_api",
+  "mcp",
+  "debug_json",
+  "graphql",
+]);
+export const BODY_RESPONSES = new Set(["mcp", "graphql"]);
 
 /**
  * Exact or prefix match against live Site Guard decoys.
@@ -121,6 +136,68 @@ export function bearerToken(authorization) {
 export function looksLikeDecoyToken(authorization) {
   const token = bearerToken(authorization);
   return token.startsWith(TOKEN_PREFIX) && token.length === TOKEN_PREFIX.length + 38;
+}
+
+/**
+ * Whether this decoy response accepts minted canary tokens and the request carries one.
+ */
+export function carriesDecoyToken(decoy, authorization) {
+  if (!decoy || !TOKEN_RESPONSES.has(decoy.response)) return false;
+  return looksLikeDecoyToken(authorization);
+}
+
+/**
+ * Match application/json or application/*+json media types.
+ */
+export function isJsonContentType(value) {
+  if (typeof value !== "string") return false;
+  const media = value.split(";")[0].trim().toLowerCase();
+  return media === "application/json" || (media.startsWith("application/") && media.endsWith("+json"));
+}
+
+/**
+ * Extract lowercase hostname without port from a Host header value.
+ */
+function stripHostPort(host) {
+  const raw = String(host || "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(`https://${raw}`).hostname.toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+/**
+ * True when browser metadata signals a cross-site request (blocks cross-site
+ * browser CSRF from triggering interactive MCP tools/call lockouts).
+ */
+export function isCrossSiteRequest(host, origin, secFetchSite) {
+  if (typeof secFetchSite === "string" && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return true;
+  }
+  if (typeof origin !== "string" || !origin.trim()) return false;
+  const trimmed = origin.trim();
+  if (trimmed.toLowerCase() === "null") return true;
+  try {
+    return new URL(trimmed).hostname.toLowerCase() !== stripHostPort(host);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Decide whether an origin probe response indicates nothing real lives at the
+ * path (so Site Guard may serve the decoy). For AI/MCP/Ollama/GraphQL APIs,
+ * a JSON 404 means a real API is present while 405 means no handler exists.
+ */
+export function originHasNothing(statusCode, contentType, decoy) {
+  if (JSON_404_REAL_RESPONSES.has(decoy?.response)) {
+    if (statusCode === 405) return true;
+    if (statusCode !== 404 && statusCode !== 410) return false;
+    return !String(contentType || "").toLowerCase().includes("json");
+  }
+  return statusCode === 404 || statusCode === 410;
 }
 
 /**

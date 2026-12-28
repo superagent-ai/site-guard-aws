@@ -13,7 +13,7 @@ import { SSMClient, GetParameterCommand, PutParameterCommand } from "@aws-sdk/cl
 import { buildAlbPathRuleBatches, compileWafPlan, fingerprint } from "./waf-rules.mjs";
 import { originCheckHash } from "./matcher.mjs";
 
-const SITE_GUARD_VERSION = "0.4.2";
+const SITE_GUARD_VERSION = "0.4.3";
 const WAF_MUTATION_DELAY_MS = 1100; // Respect fixed 1 TPS AWS WAF Update* quota
 
 const waf = new WAFV2Client({});

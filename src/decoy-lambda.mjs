@@ -1,15 +1,21 @@
 import {
+  BODY_RESPONSES,
+  MAX_FORWARDED_BODY_BYTES,
   ORIGIN_FIRST_RESPONSES,
+  TOKEN_RESPONSES,
+  carriesDecoyToken,
   hasScannerHeader,
   hasWafChallengeToken,
-  looksLikeDecoyToken,
+  isCrossSiteRequest,
+  isJsonContentType,
   matchDecoy,
   matchEvasion,
+  originHasNothing,
   safeEqual,
   tripCookieValue,
 } from "./matcher.mjs";
 
-const SITE_GUARD_VERSION = "0.4.2";
+const SITE_GUARD_VERSION = "0.4.3";
 const CONFIG_TTL_MS = Number(process.env.CONFIG_TTL_SECONDS || 60) * 1000;
 const LURE_CACHE_TTL_MS = 5 * 60_000;
 
@@ -95,6 +101,26 @@ function firstForwardedIp(xff) {
   return first || null;
 }
 
+function decodeBoundedBody(event, maxBytes) {
+  const raw = event?.body;
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  if (event.isBase64Encoded) {
+    // Reject obviously oversized base64 payloads before decoding.
+    if (raw.length > Math.ceil((maxBytes + 2) / 3) * 4 + 4) return null;
+    const buf = Buffer.from(raw, "base64");
+    if (buf.byteLength > maxBytes) return null;
+    return buf.toString("utf8");
+  }
+  if (Buffer.byteLength(raw, "utf8") > maxBytes) return null;
+  return raw;
+}
+
+function rawBodyBuffer(event) {
+  const raw = event?.body;
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
+  return event.isBase64Encoded ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
+}
+
 /**
  * Normalize either an ALB Target Group event or a Lambda Function URL event
  * (used by CloudFront cf.updateRequestOrigin) into a single request shape.
@@ -122,8 +148,12 @@ export function normalizeEvent(event) {
       country: getHeader(headers, "cloudfront-viewer-country"),
       userAgent: getHeader(headers, "user-agent"),
       authorization: getHeader(headers, "authorization"),
+      contentType: getHeader(headers, "content-type"),
+      origin: getHeader(headers, "origin"),
+      secFetchSite: getHeader(headers, "sec-fetch-site"),
       cookie: getHeader(headers, "cookie"),
       scannerHeader: getHeader(headers, "x-superagent-scanner"),
+      rawEvent: event,
     };
   }
 
@@ -158,8 +188,12 @@ export function normalizeEvent(event) {
     country: getHeader(headers, "cloudfront-viewer-country"),
     userAgent: getHeader(headers, "x-sa-user-agent") || getHeader(headers, "user-agent"),
     authorization: getHeader(headers, "x-sa-auth") || getHeader(headers, "authorization"),
+    contentType: getHeader(headers, "x-sa-content-type") || getHeader(headers, "content-type"),
+    origin: getHeader(headers, "x-sa-origin") || getHeader(headers, "origin"),
+    secFetchSite: getHeader(headers, "x-sa-sec-fetch-site") || getHeader(headers, "sec-fetch-site"),
     cookie: cookieHeader,
     scannerHeader: getHeader(headers, "x-sa-scanner") || getHeader(headers, "x-superagent-scanner"),
+    rawEvent: event,
   };
 }
 
@@ -206,10 +240,14 @@ async function fetchOriginPassthrough(originBaseUrl, passthroughSecret, req, pat
   };
   if (req.userAgent) fwdHeaders["user-agent"] = req.userAgent;
   if (req.authorization) fwdHeaders.authorization = req.authorization;
+  if (req.contentType) fwdHeaders["content-type"] = req.contentType;
+  const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  const body = hasBody ? rawBodyBuffer(req.rawEvent) : undefined;
   try {
     const res = await fetch(url, {
       method: req.method === "HEAD" ? "HEAD" : req.method,
       headers: fwdHeaders,
+      ...(body !== undefined ? { body } : {}),
       redirect: "manual",
       signal: AbortSignal.timeout(4_000),
     });
@@ -385,7 +423,7 @@ export async function handler(event) {
   }
 
   // Token-only decoys pass through unless the request carries a decoy token.
-  if (decoy?.tokenOnly && !looksLikeDecoyToken(req.authorization)) {
+  if (decoy?.tokenOnly && !carriesDecoyToken(decoy, req.authorization)) {
     decoy = null;
   }
 
@@ -399,7 +437,7 @@ export async function handler(event) {
     originBaseUrl
   ) {
     const originRes = await fetchOriginPassthrough(originBaseUrl, passthroughSecret, req);
-    if (originRes && originRes.status !== 404 && originRes.status !== 410) {
+    if (originRes && !originHasNothing(originRes.status, originRes.contentType, decoy)) {
       return buildResponse(
         req.isAlb,
         originRes.status,
@@ -431,6 +469,15 @@ export async function handler(event) {
   const passed = hasWafChallengeToken(req.cookie);
   const scanner = hasScannerHeader(req.scannerHeader, config.scanner_secret);
   const fullUrl = `${req.proto}://${req.host}${req.path}${req.query}`;
+  const shouldForwardBody =
+    req.method === "POST" &&
+    BODY_RESPONSES.has(decoy.response) &&
+    (decoy.response !== "mcp" ||
+      (isJsonContentType(req.contentType) &&
+        !isCrossSiteRequest(req.host, req.origin, req.secFetchSite)));
+  const decoyBody = shouldForwardBody
+    ? decodeBoundedBody(req.rawEvent, MAX_FORWARDED_BODY_BYTES)
+    : null;
 
   let decoyRes;
   try {
@@ -449,10 +496,11 @@ export async function handler(event) {
         client_ip: req.clientIp,
         country: req.country,
         user_agent: req.userAgent,
-        authorization:
-          decoy.response === "internal_api" || decoy.response === "mcp"
-            ? req.authorization
-            : null,
+        authorization: TOKEN_RESPONSES.has(decoy.response) ? req.authorization : null,
+        body: decoyBody,
+        content_type: req.contentType,
+        origin: req.origin,
+        sec_fetch_site: req.secFetchSite,
         trip,
         passed,
         scanner,
